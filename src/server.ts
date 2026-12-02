@@ -16,6 +16,7 @@ import {
   closeBrowser,
   getBrowser,
   isBrowserConnected,
+  SelectorNotFoundError,
 } from './capture.ts'
 import { createMcpServer } from './mcp-server.ts'
 
@@ -34,8 +35,17 @@ const CACHE_TTL = 5 * 60 * 1000
 const CACHE_MAX_ENTRIES = 100
 const cache = new Map<string, { buf: Buffer; mime: string; ts: number }>()
 
-function cacheKey(url: string, fmt: string, w: number, h: number, full: boolean) {
-  return `${url}|${fmt}|${w}|${h}|${full}`
+function cacheKey(
+  url: string,
+  fmt: string,
+  w: number,
+  h: number,
+  full: boolean,
+  blockAds: boolean,
+  selector: string,
+  hide: string
+) {
+  return `${url}|${fmt}|${w}|${h}|${full}|${blockAds}|${selector}|${hide}`
 }
 
 function cacheGet(key: string) {
@@ -67,6 +77,9 @@ interface ScreenshotQuery {
   full_page?: string
   width?: string
   height?: string
+  block_ads_and_cookies?: string
+  selector?: string
+  hide_selectors?: string
 }
 
 export async function buildApp(overrides?: Partial<typeof config>) {
@@ -182,7 +195,16 @@ export async function buildApp(overrides?: Partial<typeof config>) {
 
   // ── REST Screenshot / PDF endpoint ───────────────────────────────────────────
   app.get<{ Querystring: ScreenshotQuery }>('/screenshot', async (req, reply) => {
-    const { url, format = 'png', full_page = 'false', width = '1280', height = '800' } = req.query
+    const {
+      url,
+      format = 'png',
+      full_page = 'false',
+      width = '1280',
+      height = '800',
+      block_ads_and_cookies = 'false',
+      selector = '',
+      hide_selectors = '',
+    } = req.query
 
     if (!url) return reply.status(400).send({ error: 'url param required' })
 
@@ -193,11 +215,29 @@ export async function buildApp(overrides?: Partial<typeof config>) {
       ? (format as 'png' | 'jpeg' | 'pdf')
       : 'png'
     const fullPage = full_page === 'true'
+    const blockAdsAndCookies = block_ads_and_cookies === 'true'
+    const trimmedSelector = selector.trim() || undefined
+    const hideSelectors = hide_selectors
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
     const vpWidth = Math.min(Math.max(parseInt(width) || 1280, 320), 3840)
     const vpHeight = Math.min(Math.max(parseInt(height) || 800, 200), 2160)
 
     // Cache hit — PDFs are not cached (they're large + rarely repeated)
-    const key = fmt !== 'pdf' ? cacheKey(url, fmt, vpWidth, vpHeight, fullPage) : null
+    const key =
+      fmt !== 'pdf'
+        ? cacheKey(
+            url,
+            fmt,
+            vpWidth,
+            vpHeight,
+            fullPage,
+            blockAdsAndCookies,
+            trimmedSelector ?? '',
+            hideSelectors.join(',')
+          )
+        : null
     if (key) {
       const hit = cacheGet(key)
       if (hit) {
@@ -220,6 +260,8 @@ export async function buildApp(overrides?: Partial<typeof config>) {
               url,
               width: vpWidth,
               height: vpHeight,
+              blockAdsAndCookies,
+              hideSelectors,
               navTimeoutMs: cfg.navTimeoutMs,
             })
           : await captureScreenshot({
@@ -228,6 +270,9 @@ export async function buildApp(overrides?: Partial<typeof config>) {
               width: vpWidth,
               height: vpHeight,
               fullPage,
+              selector: trimmedSelector,
+              blockAdsAndCookies,
+              hideSelectors,
               navTimeoutMs: cfg.navTimeoutMs,
             })
 
@@ -242,7 +287,7 @@ export async function buildApp(overrides?: Partial<typeof config>) {
   })
 
   app.setErrorHandler((err, req, reply) => {
-    if (err instanceof SsrfBlockedError) {
+    if (err instanceof SsrfBlockedError || err instanceof SelectorNotFoundError) {
       return reply.status(400).send({ error: err.message })
     }
     req.log.error({ err }, 'request failed')

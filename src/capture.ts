@@ -7,11 +7,24 @@ import {
   type DnsResolver,
   type UrlCheckResult,
 } from './ssrf.ts'
+import {
+  buildHideSelectorsCss,
+  COOKIE_BANNER_HIDE_CSS,
+  extractPageMarkdown,
+  isBlockedAdOrCmpHost,
+} from './hygiene.ts'
 
 chromiumExtra.use(StealthPlugin())
 
 const MAX_CAPTURES_BEFORE_RECYCLE = 100
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+export class SelectorNotFoundError extends Error {
+  constructor(selector: string) {
+    super(`Selector not found or not visible: ${selector}`)
+    this.name = 'SelectorNotFoundError'
+  }
+}
 
 let browser: Browser | null = null
 let activeCaptures = 0
@@ -42,6 +55,8 @@ export interface SafePageOptions {
   width?: number
   height?: number
   navTimeoutMs?: number
+  blockAdsAndCookies?: boolean
+  hideSelectors?: string[]
   /** Custom DNS resolver (primarily for tests). */
   resolver?: DnsResolver
   /** Custom URL validator (primarily for tests). Defaults to `isAllowedUrl`. */
@@ -116,6 +131,11 @@ export async function withSafePage<T>(
       return route.continue()
     }
 
+    // Optional ad / tracker / CMP network blocking for subresources
+    if (opts.blockAdsAndCookies && !isMainNav && isBlockedAdOrCmpHost(reqUrl)) {
+      return route.abort('blockedbyclient')
+    }
+
     const check = await checkCached(reqUrl)
     if (!check.ok) {
       if (isMainNav) {
@@ -177,6 +197,16 @@ export async function withSafePage<T>(
       throw new SsrfBlockedError(mainFrameBlockedReason)
     }
 
+    if (opts.blockAdsAndCookies) {
+      await page.addStyleTag({ content: COOKIE_BANNER_HIDE_CSS }).catch(() => {})
+    }
+    if (opts.hideSelectors?.length) {
+      const hideCss = buildHideSelectorsCss(opts.hideSelectors)
+      if (hideCss) {
+        await page.addStyleTag({ content: hideCss }).catch(() => {})
+      }
+    }
+
     return await fn(page)
   } finally {
     await ctx.close().catch(() => {})
@@ -195,8 +225,12 @@ export async function captureScreenshot(opts: {
   width: number
   height: number
   fullPage: boolean
+  selector?: string
+  blockAdsAndCookies?: boolean
+  hideSelectors?: string[]
   navTimeoutMs?: number
   resolver?: DnsResolver
+  urlValidator?: (rawUrl: string) => Promise<UrlCheckResult>
 }): Promise<{ data: Buffer; mime: string }> {
   return withSafePage(
     opts.url,
@@ -204,16 +238,35 @@ export async function captureScreenshot(opts: {
       width: opts.width,
       height: opts.height,
       navTimeoutMs: opts.navTimeoutMs,
+      blockAdsAndCookies: opts.blockAdsAndCookies,
+      hideSelectors: opts.hideSelectors,
       resolver: opts.resolver,
+      urlValidator: opts.urlValidator,
     },
     async (page) => {
-      const data = Buffer.from(
-        await page.screenshot({
-          type: opts.format,
-          fullPage: opts.fullPage,
-          quality: opts.format === 'jpeg' ? 85 : undefined,
-        })
-      )
+      let data: Buffer
+      if (opts.selector) {
+        const loc = page.locator(opts.selector).first()
+        try {
+          await loc.waitFor({ state: 'visible', timeout: 5_000 })
+        } catch {
+          throw new SelectorNotFoundError(opts.selector)
+        }
+        data = Buffer.from(
+          await loc.screenshot({
+            type: opts.format,
+            quality: opts.format === 'jpeg' ? 85 : undefined,
+          })
+        )
+      } else {
+        data = Buffer.from(
+          await page.screenshot({
+            type: opts.format,
+            fullPage: opts.fullPage,
+            quality: opts.format === 'jpeg' ? 85 : undefined,
+          })
+        )
+      }
       return {
         data,
         mime: opts.format === 'jpeg' ? 'image/jpeg' : 'image/png',
@@ -226,8 +279,11 @@ export async function capturePdf(opts: {
   url: string
   width?: number
   height?: number
+  blockAdsAndCookies?: boolean
+  hideSelectors?: string[]
   navTimeoutMs?: number
   resolver?: DnsResolver
+  urlValidator?: (rawUrl: string) => Promise<UrlCheckResult>
 }): Promise<{ data: Buffer; mime: string }> {
   return withSafePage(
     opts.url,
@@ -235,7 +291,10 @@ export async function capturePdf(opts: {
       width: opts.width,
       height: opts.height,
       navTimeoutMs: opts.navTimeoutMs,
+      blockAdsAndCookies: opts.blockAdsAndCookies,
+      hideSelectors: opts.hideSelectors,
       resolver: opts.resolver,
+      urlValidator: opts.urlValidator,
     },
     async (page) => {
       const data = Buffer.from(
@@ -250,32 +309,47 @@ export async function describePage(opts: {
   url: string
   width: number
   height?: number
+  blockAdsAndCookies?: boolean
+  hideSelectors?: string[]
+  includeMarkdown?: boolean
+  maxMarkdownChars?: number
   navTimeoutMs?: number
   resolver?: DnsResolver
+  urlValidator?: (rawUrl: string) => Promise<UrlCheckResult>
 }): Promise<{
   title: string
   h1: string
   metaDesc: string
+  markdown: string
   screenshot: Buffer
 }> {
+  const includeMd = opts.includeMarkdown ?? true
+  const maxMd = opts.maxMarkdownChars ?? 4000
+
   return withSafePage(
     opts.url,
     {
       width: opts.width,
       height: opts.height ?? 800,
       navTimeoutMs: opts.navTimeoutMs,
+      blockAdsAndCookies: opts.blockAdsAndCookies,
+      hideSelectors: opts.hideSelectors,
       resolver: opts.resolver,
+      urlValidator: opts.urlValidator,
     },
     async (page) => {
-      const [title, h1, metaDesc, screenshot] = await Promise.all([
+      const [title, h1, metaDesc, markdown, screenshot] = await Promise.all([
         page.title(),
         page.$eval('h1', (el) => el.textContent?.trim() ?? '').catch(() => ''),
         page
           .$eval('meta[name="description"]', (el) => el.getAttribute('content') ?? '')
           .catch(() => ''),
+        includeMd
+          ? page.evaluate(extractPageMarkdown, maxMd).catch(() => '')
+          : Promise.resolve(''),
         page.screenshot({ type: 'png' }),
       ])
-      return { title, h1, metaDesc, screenshot: Buffer.from(screenshot) }
+      return { title, h1, metaDesc, markdown, screenshot: Buffer.from(screenshot) }
     }
   )
 }
