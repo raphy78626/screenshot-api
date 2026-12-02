@@ -1,12 +1,14 @@
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import rateLimit from '@fastify/rate-limit'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { errors as playwrightErrors } from 'playwright'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { appendFile } from 'node:fs/promises'
 import pLimit from 'p-limit'
 import { config } from './config.ts'
+import { authenticateRequest } from './auth.ts'
 import { isAllowedUrl, SsrfBlockedError } from './ssrf.ts'
 import {
   capturePdf,
@@ -15,9 +17,17 @@ import {
   getBrowser,
   isBrowserConnected,
 } from './capture.ts'
+import { createMcpServer } from './mcp-server.ts'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const PUBLIC_DIR = resolve(__dirname, '../docs')
+
+const PUBLIC_PATHS = ['/health', '/', '/waitlist', '/.well-known/mcp/server-card.json']
+
+function isPublicPath(url: string): boolean {
+  const pathOnly = url.split('?')[0]
+  return PUBLIC_PATHS.includes(pathOnly)
+}
 
 // ── Response cache (5 min TTL, bounded size, skipped for PDF) ─────────────────
 const CACHE_TTL = 5 * 60 * 1000
@@ -71,22 +81,21 @@ export async function buildApp(overrides?: Partial<typeof config>) {
     max: cfg.rateLimitMax,
     timeWindow: '1 minute',
     keyGenerator: (req) => {
+      const auth = authenticateRequest(req, cfg)
+      if (auth.ok && !auth.identity.startsWith('ip:')) return auth.identity
       const rapidUser = req.headers['x-rapidapi-user']
-      return (rapidUser ? String(rapidUser) : null) ?? req.ip
+      return (rapidUser ? `rapid:${String(rapidUser)}` : null) ?? req.ip
     },
-    allowList: (req) => req.url === '/health',
+    allowList: (req) => req.url === '/health' || req.method === 'OPTIONS',
   })
 
   app.register(fastifyStatic, { root: PUBLIC_DIR, prefix: '/' })
 
-  // Proxy-secret guard: keeps direct callers from bypassing billing
+  // Auth guard: supports self-serve API keys (Bearer / X-API-Key) and RapidAPI proxy secret
   app.addHook('onRequest', async (req, reply) => {
-    if (!cfg.proxySecret) return
-    const pub = ['/health', '/', '/waitlist']
-    if (pub.some((p) => req.url === p || req.url.startsWith(p + '?'))) return
-    const secret =
-      req.headers['x-rapidapi-proxy-secret'] ?? req.headers['x-proxy-secret']
-    if (secret !== cfg.proxySecret) {
+    if (req.method === 'OPTIONS' || isPublicPath(req.url)) return
+    const auth = authenticateRequest(req, cfg)
+    if (!auth.ok) {
       return reply.status(401).send({ error: 'unauthorized' })
     }
   })
@@ -116,6 +125,62 @@ export async function buildApp(overrides?: Partial<typeof config>) {
 
   const limit = pLimit(cfg.maxConcurrency)
 
+  // ── Hosted Remote Streamable HTTP MCP endpoint (stateless) ───────────────────
+  app.options('/mcp', async (_, reply) => {
+    reply
+      .header('Access-Control-Allow-Origin', '*')
+      .header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+      .header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, Mcp-Session-Id')
+      .status(204)
+      .send()
+  })
+
+  app.post('/mcp', async (req, reply) => {
+    if (limit.pendingCount > 10) {
+      return reply.status(503).send({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Server busy, try again shortly' },
+        id: null,
+      })
+    }
+
+    const mcpServer = createMcpServer({
+      navTimeoutMs: cfg.navTimeoutMs,
+      runLimited: (fn) => limit(fn),
+    })
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    })
+
+    reply.raw.setHeader('Access-Control-Allow-Origin', '*')
+    reply.raw.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-API-Key, Mcp-Session-Id'
+    )
+
+    reply.hijack()
+    reply.raw.on('close', () => {
+      void transport.close().catch(() => {})
+      void mcpServer.close().catch(() => {})
+    })
+
+    await mcpServer.connect(transport)
+    await transport.handleRequest(req.raw, reply.raw, req.body)
+  })
+
+  for (const method of ['get', 'delete'] as const) {
+    app[method]('/mcp', async (_, reply) => {
+      reply.header('Access-Control-Allow-Origin', '*')
+      return reply.status(405).send({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed on stateless MCP endpoint' },
+        id: null,
+      })
+    })
+  }
+
+  // ── REST Screenshot / PDF endpoint ───────────────────────────────────────────
   app.get<{ Querystring: ScreenshotQuery }>('/screenshot', async (req, reply) => {
     const { url, format = 'png', full_page = 'false', width = '1280', height = '800' } = req.query
 
