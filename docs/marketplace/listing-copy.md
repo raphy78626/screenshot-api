@@ -4,7 +4,7 @@
 > **Before clicking Resubmit:**
 > - Fill in **all** fields below: Tagline, Summary, Full Description, all 3 Highlights (each with screenshot), Documentation URL, Privacy Policy URL, and Support Email.
 > - In **Developer Console → Distribution**, enter Support Contact as plain email `raphy78626@gmail.com` (do **not** prefix with `mailto:`).
-> - List v1 as **Free** on Marketplace (matches `License: false` in `forge-app/manifest.yml` prod v3). Add Paid-via-Atlassian user tiers after initial installs validate demand.
+> - List as **Paid via Atlassian** (matches `app.licensing.enabled: true` in `forge-app/manifest.yml`). Every installer automatically receives a 30-day free trial via Atlassian Marketplace.
 
 ---
 
@@ -69,7 +69,7 @@ Confluence's native PDF export handles single pages without bulk bundling, crypt
 ---
 
 ## Listing Metadata & Links
-- **Pricing model (v1):** Free (up to 5 pages per export; paid unlimited + weekly scheduled capture planned via Paid via Atlassian)
+- **Pricing model:** Paid via Atlassian (30-day free trial automatically included; unlimited pages + weekly scheduled capture; suggested user-tier pricing starting at $10/mo for ≤10 users, ~$1.50–$2/user/mo for 11–100 users)
 - **Primary Category:** IT & Ops (or Documentation)
 - **Secondary Category:** Admin tools / Compliance
 - **Support Email:** `raphy78626@gmail.com` *(plain email, no `mailto:`)*

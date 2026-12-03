@@ -1,8 +1,9 @@
 import Resolver from '@forge/resolver';
-import { route, storage, authorize } from '@forge/api';
-import api from '@forge/api';
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
-import { sha256, sanitizeFilename, buildManifestEntry, buildBundle, buildVerificationTxt } from './evidence.js';
+import api, { route, authorize, getAppContext } from '@forge/api';
+import { kvs } from '@forge/kvs';
+import { sha256, buildManifestEntry, buildBundle, buildVerificationTxt } from './evidence.js';
+import { generatePdf } from './pdf.js';
+import { isPaidLicense } from './license.js';
 
 const resolver = new Resolver();
 
@@ -30,13 +31,17 @@ async function assertUserCanUpdate(pageId) {
 }
 
 // ── License check (free vs paid) ─────────────────────────────────────────────
-async function isPaidUser(context) {
+function getLicenseInfo(context) {
+  if (context?.license) return context.license;
   try {
-    const licenseInfo = context.license;
-    return licenseInfo?.active === true && licenseInfo?.type !== 'FREE';
+    return getAppContext()?.license ?? null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function isPaidUser(context) {
+  return isPaidLicense(getLicenseInfo(context));
 }
 
 // ── Fetch pages in a space (interactive — asUser only) ───────────────────────
@@ -118,235 +123,7 @@ async function getPageViewHtml(pageId, fallbackHtml) {
   return viewRes.ok ? (await viewRes.json()).body?.view?.value : fallbackHtml;
 }
 
-// sha256, sanitizeFilename, buildManifestEntry, buildBundle imported from ./evidence.js
-
-// WinAnsi-safe string — strip chars outside printable Latin-1 + ASCII control chars
-// WinAnsi encoding rejects: 0x00-0x1F control chars, 0x7F DEL, and 0x81/0x8D/0x8F/0x90/0x9D
-function winAnsi(s) {
-  return String(s || '')
-    .replace(/[^\x00-\xFF]/g, '?')   // non-Latin-1 → ?
-    .replace(/[\x00-\x1F\x7F-\x9F]/g, ' ') // control chars → space
-    .replace(/\x01/g, '');           // strip internal placeholder
-}
-
-// ── Block-based HTML → PDF renderer ──────────────────────────────────────────
-// Returns an array of block objects: { type, text, level?, indent? }
-// Types: heading | paragraph | bullet | code | image | rule | blank
-function parseHtmlBlocks(html) {
-  const blocks = [];
-  const src = (html || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '');
-
-  function decodeEntities(s) {
-    return s
-      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-      .replace(/&nbsp;/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"')
-      .replace(/&[a-z]+;/gi, ' ');
-  }
-  function stripTags(s) { return decodeEntities(s.replace(/<[^>]+>/g, '')); }
-
-  // Process headings
-  let remaining = src.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h[1-6]>/gi, (_, level, inner) => {
-    const text = winAnsi(stripTags(inner).trim());
-    if (text) blocks.push({ type: 'heading', level: parseInt(level, 10), text, _pos: blocks.length });
-    return '\x01'; // placeholder
-  });
-
-  // Process code/pre blocks
-  remaining = remaining.replace(/<(?:pre|code)[^>]*>([\s\S]*?)<\/(?:pre|code)>/gi, (_, inner) => {
-    const text = winAnsi(decodeEntities(inner.replace(/<[^>]+>/g, '')).trim());
-    if (text) blocks.push({ type: 'code', text, _pos: blocks.length });
-    return '\x01';
-  });
-
-  // Process images
-  remaining = remaining.replace(/<img[^>]*(?:alt="([^"]*)")?[^>]*>/gi, (_, alt) => {
-    const label = alt ? `[image: ${winAnsi(alt)}]` : '[image]';
-    blocks.push({ type: 'image', text: label, _pos: blocks.length });
-    return '\x01';
-  });
-
-  // Process table rows: collect th/td cells per row
-  remaining = remaining.replace(/<tr[^>]*>([\s\S]*?)<\/tr>/gi, (_, inner) => {
-    const cells = [];
-    inner.replace(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi, (__, cell) => {
-      cells.push(winAnsi(stripTags(cell).trim()));
-    });
-    if (cells.length) {
-      const isHeader = /<th/i.test(inner);
-      blocks.push({ type: 'tablerow', text: cells.join(' | '), bold: isHeader, _pos: blocks.length });
-    }
-    return '\x01';
-  });
-
-  // Process list items (simple — no deep nesting needed for audit docs)
-  remaining = remaining.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => {
-    const text = winAnsi(stripTags(inner).trim());
-    if (text) blocks.push({ type: 'bullet', text, indent: 16, _pos: blocks.length });
-    return '\x01';
-  });
-
-  // Process paragraphs
-  remaining = remaining.replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, (_, inner) => {
-    const text = winAnsi(stripTags(inner).trim());
-    if (text) blocks.push({ type: 'paragraph', text, _pos: blocks.length });
-    return '\x01';
-  });
-
-  // Leftover text (not in any block tag)
-  const leftover = winAnsi(stripTags(remaining).replace(/\x01/g, '').replace(/\n{3,}/g, '\n\n').trim());
-  if (leftover) blocks.push({ type: 'paragraph', text: leftover, _pos: blocks.length });
-
-  // Sort by original position so heading/code/img come before para when both matched same region
-  blocks.sort((a, b) => a._pos - b._pos);
-  return blocks;
-}
-
-// ── Generate a PDF using pdf-lib (pure JS, no native deps) ───────────────────
-async function generatePdf(page, viewHtml, sourceHash, capturedAt) {
-  const pdfDoc = await PDFDocument.create();
-  const fontBold   = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontReg    = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontMono   = await pdfDoc.embedFont(StandardFonts.Courier);
-
-  const W = 595, H = 842, margin = 50, lineH = 14;
-  const blue  = rgb(0, 0.32, 0.8);
-  const grey  = rgb(0.42, 0.47, 0.55);
-  const black = rgb(0.09, 0.17, 0.3);
-
-  // Word-wrap helper
-  function wrapText(text, font, size, maxW) {
-    const lines = [];
-    for (const para of String(text || '').split('\n')) {
-      const words = para.split(' ');
-      let line = '';
-      for (const word of words) {
-        const test = line ? `${line} ${word}` : word;
-        if (font.widthOfTextAtSize(test, size) > maxW && line) {
-          lines.push(line);
-          line = word;
-        } else {
-          line = test;
-        }
-      }
-      lines.push(line);
-    }
-    return lines;
-  }
-
-  function newPage() {
-    const p = pdfDoc.addPage([W, H]);
-    return { page: p, y: H - margin };
-  }
-
-  function drawText(ctx, text, font, size, color, indent = 0) {
-    const maxW = W - margin * 2 - indent;
-    const wrapped = wrapText(text, font, size, maxW);
-    for (const line of wrapped) {
-      if (ctx.y < margin + lineH) {
-        const next = newPage();
-        ctx.page = next.page;
-        ctx.y = next.y;
-      }
-      ctx.page.drawText(line, { x: margin + indent, y: ctx.y, size, font, color });
-      ctx.y -= lineH;
-    }
-  }
-
-  const ctx = newPage();
-
-  // Title
-  drawText(ctx, winAnsi(page.title), fontBold, 16, blue);
-  ctx.y -= 6;
-
-  // Metadata block
-  const baseUrl = page._links?.base ?? '';
-  const webui   = page._links?.webui ?? '';
-  const meta = [
-    ['Space',         page.space?.key ?? '—'],
-    ['Version',       String(page.version?.number ?? '—')],
-    ['Last modified', page.version?.when ?? '—'],
-    ['Captured at',   capturedAt],
-    ['Source SHA-256', sourceHash],
-    ['URL',           webui ? winAnsi(`${baseUrl}${webui}`) : '—'],
-  ];
-  for (const [label, value] of meta) {
-    if (ctx.y < margin + lineH) { const n = newPage(); ctx.page = n.page; ctx.y = n.y; }
-    ctx.page.drawText(`${label}: `, { x: margin, y: ctx.y, size: 9, font: fontBold, color: grey });
-    const labelW = fontBold.widthOfTextAtSize(`${label}: `, 9);
-    drawText(ctx, value, fontReg, 9, grey, labelW + 2);
-    ctx.y -= 2;
-  }
-
-  // Divider
-  ctx.y -= 6;
-  ctx.page.drawLine({ start: { x: margin, y: ctx.y }, end: { x: W - margin, y: ctx.y }, thickness: 0.5, color: grey });
-  ctx.y -= 14;
-
-  // Structured body rendering
-  const headingSizes = [0, 15, 13.5, 12.5, 12, 11.5, 11];
-  const blocks = parseHtmlBlocks(viewHtml);
-
-  if (blocks.length === 0) {
-    drawText(ctx, '(no content)', fontReg, 11, grey);
-  }
-
-  for (const block of blocks) {
-    if (ctx.y < margin + lineH * 2) {
-      const n = newPage(); ctx.page = n.page; ctx.y = n.y;
-    }
-    switch (block.type) {
-      case 'heading': {
-        ctx.y -= 4;
-        const sz = headingSizes[block.level] ?? 11;
-        drawText(ctx, block.text, fontBold, sz, black);
-        ctx.y -= 2;
-        break;
-      }
-      case 'paragraph':
-        drawText(ctx, block.text, fontReg, 11, black);
-        ctx.y -= 4;
-        break;
-      case 'bullet':
-        drawText(ctx, `- ${block.text}`, fontReg, 11, black, block.indent ?? 16);
-        break;
-      case 'code': {
-        const codeLines = block.text.split('\n');
-        for (const cl of codeLines) {
-          drawText(ctx, cl || ' ', fontMono, 9, black);
-        }
-        ctx.y -= 4;
-        break;
-      }
-      case 'tablerow':
-        drawText(ctx, block.text, block.bold ? fontBold : fontReg, 10, black);
-        break;
-      case 'image':
-        drawText(ctx, block.text, fontReg, 10, grey);
-        ctx.y -= 2;
-        break;
-      default:
-        break;
-    }
-  }
-
-  // Audit footer on every page (filled after PDF bytes computed to get pdfSha256)
-  // Stamp audit footer — no hash in footer text (hash is computed over final bytes below)
-  const allPages = pdfDoc.getPages();
-  const footer = `Captured for audit evidence — ${capturedAt}`;
-  allPages.forEach((p, i) => {
-    p.drawText(footer, { x: margin, y: 30, size: 7, font: fontReg, color: grey });
-    p.drawText(`page ${i + 1} of ${allPages.length}`, { x: W - margin - 60, y: 30, size: 7, font: fontReg, color: grey });
-  });
-
-  const finalBytes = await pdfDoc.save();
-  const finalBuf = Buffer.from(finalBytes);
-  // Hash the exact bytes that land in the ZIP — shasum -a 256 <file.pdf> will match this
-  const pdfSha256 = sha256(finalBuf);
-
-  return { buffer: finalBuf, pdfSha256 };
-}
+// PDF generation and evidence bundling live in ./pdf.js and ./evidence.js.
 
 
 // ── Attach ZIP to a Confluence page (interactive — asUser only) ─────────────
@@ -550,14 +327,14 @@ async function recordExport(pageCount, scheduled = false) {
   try {
     const day = new Date().toISOString().substring(0, 10); // YYYY-MM-DD
     const key = `stats:${day}`;
-    const prev = (await storage.get(key)) ?? { exports: 0, pages: 0, scheduled: 0 };
-    await storage.set(key, {
+    const prev = (await kvs.get(key)) ?? { exports: 0, pages: 0, scheduled: 0 };
+    await kvs.set(key, {
       exports: prev.exports + 1,
       pages: prev.pages + pageCount,
       scheduled: prev.scheduled + (scheduled ? 1 : 0),
     });
-    const totals = (await storage.get('stats:totals')) ?? { exports: 0, pages: 0 };
-    await storage.set('stats:totals', {
+    const totals = (await kvs.get('stats:totals')) ?? { exports: 0, pages: 0 };
+    await kvs.set('stats:totals', {
       exports: totals.exports + 1,
       pages: totals.pages + pageCount,
     });
@@ -568,9 +345,11 @@ async function recordExport(pageCount, scheduled = false) {
 
 // ── Resolver: check license status ───────────────────────────────────────────
 resolver.define('getLicenseStatus', async ({ context }) => {
-  const paid = await isPaidUser(context);
+  const licenseInfo = getLicenseInfo(context);
+  const paid = isPaidLicense(licenseInfo);
   return {
     paid,
+    isEvaluation: Boolean(licenseInfo?.isEvaluation),
     freePageLimit: FREE_TIER_PAGE_LIMIT,
     tier: paid ? 'paid' : 'free',
   };
@@ -581,7 +360,7 @@ const SCHEDULE_KEY = 'scheduleConfig';
 
 resolver.define('saveSchedule', async ({ payload, context }) => {
   const paid = await isPaidUser(context);
-  if (!paid) return { error: 'Scheduled capture requires a paid plan.' };
+  if (!paid) return { error: 'Scheduled capture requires an active Paid via Atlassian license.' };
   const { spaceKey, pageIds, attachToPageId } = payload;
   if (!spaceKey || !pageIds?.length) return { error: 'spaceKey and pageIds required' };
 
@@ -595,7 +374,7 @@ resolver.define('saveSchedule', async ({ payload, context }) => {
     return { error: permErr.message, permissionDenied: true };
   }
 
-  await storage.set(SCHEDULE_KEY, {
+  await kvs.set(SCHEDULE_KEY, {
     spaceKey,
     pageIds,
     attachToPageId: attachToPageId ?? null,
@@ -606,7 +385,7 @@ resolver.define('saveSchedule', async ({ payload, context }) => {
 });
 
 resolver.define('getSchedule', async ({ context }) => {
-  const config = await storage.get(SCHEDULE_KEY);
+  const config = await kvs.get(SCHEDULE_KEY);
   if (!config) return { config: null };
   // Only expose schedule metadata to the creator or users authorized to read the scheduled pages
   if (config.createdBy && config.createdBy === context.accountId) {
@@ -619,7 +398,7 @@ resolver.define('getSchedule', async ({ context }) => {
 });
 
 resolver.define('deleteSchedule', async ({ context }) => {
-  const config = await storage.get(SCHEDULE_KEY);
+  const config = await kvs.get(SCHEDULE_KEY);
   if (!config) return { success: true };
   const isCreator = config.createdBy && config.createdBy === context.accountId;
   const canRead = !isCreator && config.pageIds?.length
@@ -628,7 +407,7 @@ resolver.define('deleteSchedule', async ({ context }) => {
   if (!isCreator && !canRead) {
     return { error: 'Permission denied: you cannot modify this schedule.', permissionDenied: true };
   }
-  await storage.delete(SCHEDULE_KEY);
+  await kvs.delete(SCHEDULE_KEY);
   return { success: true };
 });
 
@@ -701,7 +480,11 @@ async function attachZipToPageAsApp(pageId, zipBuffer, filename) {
 
 // ── Scheduled trigger: weekly evidence capture ────────────────────────────────
 async function runScheduledExport() {
-  const config = await storage.get(SCHEDULE_KEY);
+  if (!isPaidLicense(getLicenseInfo(null))) {
+    console.log('[scheduled] license inactive, skipping');
+    return;
+  }
+  const config = await kvs.get(SCHEDULE_KEY);
   if (!config) {
     console.log('[scheduled] no config saved, skipping');
     return;
@@ -754,14 +537,14 @@ async function runScheduledExport() {
 // ── Resolver: usage stats ────────────────────────────────────────────────────
 resolver.define('getStats', async () => {
   try {
-    const totals = (await storage.get('stats:totals')) ?? { exports: 0, pages: 0 };
+    const totals = (await kvs.get('stats:totals')) ?? { exports: 0, pages: 0 };
     // Last 7 days
     const days = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const day = d.toISOString().substring(0, 10);
-      const data = (await storage.get(`stats:${day}`)) ?? { exports: 0, pages: 0, scheduled: 0 };
+      const data = (await kvs.get(`stats:${day}`)) ?? { exports: 0, pages: 0, scheduled: 0 };
       days.push({ date: day, ...data });
     }
     return { totals, days };

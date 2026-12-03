@@ -138,7 +138,7 @@ function SchedulePanel({ result, selectedPages, spaceKey, license, onSaved }) {
       <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>Weekly automated capture</div>
       {!isPaid ? (
         <div style={{ ...styles.banner('#DEEBFF'), fontSize: 13 }}>
-          Weekly automated capture is part of the upcoming <strong>Paid via Atlassian</strong> tier (coming soon).
+          Weekly automated capture requires an active <strong>Paid via Atlassian</strong> license (includes a 30-day free trial via Atlassian Marketplace).
         </div>
       ) : schedule ? (
         <div style={styles.banner('#E3FCEF')}>
@@ -350,7 +350,12 @@ function App() {
 
       {license && !license.paid && (
         <div style={styles.banner('#DEEBFF')}>
-          <strong>Free tier</strong> — up to {license.freePageLimit} pages per export. Full SHA-256 verification included.
+          <strong>Unlicensed / Free limit</strong> — up to {license.freePageLimit} pages per export. Activate a <strong>Paid via Atlassian</strong> license (30-day free trial) for unlimited pages and weekly scheduled capture.
+        </div>
+      )}
+      {license && license.paid && license.isEvaluation && (
+        <div style={styles.banner('#E3FCEF')}>
+          <strong>30-day free trial active</strong> — unlimited pages and weekly scheduled capture enabled.
         </div>
       )}
 

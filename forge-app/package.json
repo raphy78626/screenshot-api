@@ -6,11 +6,13 @@
   "scripts": {
     "build": "forge build",
     "deploy": "forge deploy",
-    "dev": "forge tunnel"
+    "dev": "forge tunnel",
+    "test": "node --test test/evidence.test.mjs"
   },
   "dependencies": {
     "@forge/api": "^4.0.0",
     "@forge/bridge": "^6.1.0",
+    "@forge/kvs": "^2.1.3",
     "@forge/react": "^12.0.1",
     "@forge/resolver": "^2.0.0",
     "@forge/ui": "^1.0.0",

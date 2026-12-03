@@ -33,6 +33,7 @@ The app stores minimal operational records per site inside **Atlassian Forge KVS
    - Space key
    - List of selected page IDs
    - Optional: the ID of a Confluence page to attach exports to
+   - Creator's Atlassian `accountId` (used solely to authorize viewing or removing the schedule)
    - You can delete this record at any time from the app's UI by removing the schedule.
 2. **Aggregate export counters** (used solely to display the in-app *Usage stats* panel):
    - Daily and all-time counts of exports run and pages captured (`stats:YYYY-MM-DD`, `stats:totals`)
@@ -46,7 +47,7 @@ No personal information and no page content are persisted.
 
 - We do not collect, transmit, or store page content on any external server.
 - We do not transmit analytics, usage statistics, or telemetry to any external service (aggregate export counts stay strictly inside your tenant's Forge KVS).
-- We do not store user names, email addresses, or account IDs beyond the duration of a single export invocation.
+- We do not store user names or email addresses. The only account identifier persisted is the schedule creator's Atlassian `accountId` if you explicitly save a weekly schedule, and it is removed immediately when you delete the schedule.
 - We do not use cookies or tracking technologies.
 
 ---
