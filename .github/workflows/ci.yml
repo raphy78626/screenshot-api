@@ -16,8 +16,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: npm --prefix forge-app ci --omit=dev
-      - run: npm --prefix forge-app test
+      - working-directory: forge-app
+        run: npm install --omit=dev --no-audit --no-fund && npm test
 
   deploy:
     needs: test
