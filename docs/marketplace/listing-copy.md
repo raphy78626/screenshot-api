@@ -75,6 +75,7 @@ Confluence's native PDF export handles single pages without bulk bundling, crypt
 - **Support Email:** `raphy78626@gmail.com` *(plain email, no `mailto:`)*
 - **Documentation / Homepage URL:** `https://raphy78626.github.io/screenshot-api/audit-evidence/`
 - **Privacy Policy URL:** `https://raphy78626.github.io/screenshot-api/privacy`
+- **Security Policy URL:** `https://raphy78626.github.io/screenshot-api/security`
 - **Source / Issue Tracker:** `https://github.com/raphy78626/screenshot-api`
 
 ## Media Assets (`docs/marketplace/`)
